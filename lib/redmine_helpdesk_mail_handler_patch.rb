@@ -16,6 +16,7 @@ module RedmineHelpdeskMailHandlerPatch
     end
     first_reply_enabled = send_first_reply_enabled?(issue.project)
     first_reply_sent = false
+    skipped_note_saved = false
 
     # Keep the legacy TI sender auto-assignment behavior without
     # overriding project defaults for regular single-project senders.
@@ -43,6 +44,7 @@ module RedmineHelpdeskMailHandlerPatch
       issue.reload
       issue.description = email_details + issue.description
       issue.save
+      skipped_note_saved = true
 
       custom_value = custom_field_value(issue,'owner-email')
       if custom_value.present? && custom_value.value.to_s.strip.empty?
@@ -78,6 +80,14 @@ module RedmineHelpdeskMailHandlerPatch
       ).deliver
     end
 
+    # tell the team about client files that could not be saved
+    note = helpdesk_skipped_attachments_note
+    if note.present? && !skipped_note_saved
+      issue.reload
+      issue.description = note + issue.description.to_s
+      issue.save
+    end
+
     after_dispatch_to_default_hook issue
     return issue
   end
@@ -87,17 +97,52 @@ module RedmineHelpdeskMailHandlerPatch
   def after_dispatch_to_default_hook(issue)
   end
 
-  # Fix an issue with email.has_attachments?
+  # Saves every file of the email on +obj+ (issue or journal's issue).
+  #
+  # Each file is handled on its own: a file Redmine refuses (too large,
+  # forbidden extension, unreadable encoding, ...) no longer aborts the
+  # others or the whole email. Refused files are logged and listed in the
+  # ticket (see helpdesk_skipped_attachments_note), so the team knows a
+  # client document is missing instead of it silently disappearing.
   def add_attachments(obj)
-     if !email.attachments.nil? && email.attachments.size > 0
-       email.attachments.each do |attachment|
-         obj.attachments << Attachment.create(:container => obj,
-                           :file => attachment.decoded,
-                           :filename => attachment.filename,
-                           :author => user,
-                           :content_type => attachment.mime_type)
+    return if email.attachments.nil? || email.attachments.empty?
+
+    email.attachments.each_with_index do |attachment, i|
+      filename = attachment.filename.to_s.strip
+      filename = "attachment-#{i + 1}" if filename.empty?
+      begin
+        # body.decoded keeps the file bytes as sent; #decoded transcodes
+        # text/* files and can raise on unknown charsets
+        content = attachment.body.decoded
+        next if content.nil? || content.bytesize == 0
+
+        a = Attachment.create(:container => obj,
+                              :file => content,
+                              :filename => filename,
+                              :author => user,
+                              :content_type => attachment.mime_type)
+        if a.persisted?
+          obj.attachments << a
+        else
+          helpdesk_skip_attachment(filename, a.errors.full_messages.join(', '))
+        end
+      rescue => e
+        helpdesk_skip_attachment(filename, "#{e.class}: #{e.message}")
       end
     end
+  end
+
+  def helpdesk_skip_attachment(filename, reason)
+    logger&.error "MailHandler: attachment #{filename} of message #{email.message_id} could not be saved: #{reason}"
+    (@helpdesk_skipped_attachments ||= []) << [filename, reason]
+  end
+
+  # Text listing the email's files that could not be saved, or ''.
+  def helpdesk_skipped_attachments_note
+    return '' if @helpdesk_skipped_attachments.blank?
+    lines = @helpdesk_skipped_attachments.map { |name, reason| "* #{name} (#{reason})" }
+    "Attachments of this email that could not be added to the ticket:\n" +
+      lines.join("\n") + "\n\n"
   end
 
   # Overrides the receive_issue_reply method
@@ -163,6 +208,8 @@ module RedmineHelpdeskMailHandlerPatch
     ).first
   end
 
+  # Senders who belong to exactly one active project are routed to it;
+  # everyone else follows the normal Redmine flow.
   def sender_project
     return unless user.is_a?(User) && !user.anonymous?
 
@@ -189,7 +236,8 @@ module RedmineHelpdeskMailHandlerPatch
     details << "To:   " + @email[:to].formatted.join(', ') + "\n" if !@email.to.nil?
     details << "Cc:   " + @email[:cc].formatted.join(', ') + "\n" if !@email.cc.nil?
     details << "Date: " + @email[:date].to_s + "\n"
-    "<pre>\n" + Mail::Encodings.unquote_and_convert_to(details, 'utf-8') + "</pre>\n\n"
+    "<pre>\n" + Mail::Encodings.unquote_and_convert_to(details, 'utf-8') + "</pre>\n\n" +
+      helpdesk_skipped_attachments_note
   end
 
 end # module RedmineHelpdeskMailHandlerPatch

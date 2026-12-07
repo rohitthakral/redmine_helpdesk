@@ -116,7 +116,33 @@ class MailHandlerPatchTest < ActiveSupport::TestCase
     assert User.find(2).login, issue.author.login
   end
 
-  # TODO: Attachments
+  def test_refused_attachment_does_not_drop_the_others
+    HelpdeskMailer.any_instance.stubs(:email_to_supportclient).returns(stub(:deliver => true))
+    with_settings :attachment_extensions_denied => 'exe' do
+      issue = submit_email('ticket_with_refused_attachment.eml',
+                           :issue => {:project => 'helpdesk_project_1'},
+                           :unknown_user => 'accept',
+                           :no_permission_check => 1)
+      assert_issue_created issue
+      assert_equal ['client-notes.txt'], issue.attachments.map(&:filename)
+      assert_equal "Client document content
+", File.binread(issue.attachments.first.diskfile)
+      # the team is told which client file is missing
+      assert_include 'could not be added to the ticket', issue.description
+      assert_include '* setup.exe', issue.description
+    end
+  end
+
+  def test_all_accepted_attachments_leave_no_warning
+    HelpdeskMailer.any_instance.stubs(:email_to_supportclient).returns(stub(:deliver => true))
+    issue = submit_email('ticket_with_refused_attachment.eml',
+                         :issue => {:project => 'helpdesk_project_1'},
+                         :unknown_user => 'accept',
+                         :no_permission_check => 1)
+    assert_issue_created issue
+    assert_equal ['client-notes.txt', 'setup.exe'], issue.attachments.map(&:filename).sort
+    assert_not_include 'could not be added', issue.description
+  end
 
   def submit_email(filename, options={})
     raw = IO.read(File.join(TestHelper.files_path, 'mail_handler', filename))
