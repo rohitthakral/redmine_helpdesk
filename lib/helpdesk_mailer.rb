@@ -48,19 +48,6 @@ class HelpdeskMailer < ActionMailer::Base
     if carbon_copy.nil?
       carbon_copy = issue.custom_value_for(ct).try(:value)
     end
-    # add any attachements
-    if journal.present? && text.present?
-      journal.details.each do |d|
-        if d.property == 'attachment'
-          a = Attachment.find(d.prop_key)
-          begin
-            attachments[a.filename] = File.binread(a.diskfile)
-          rescue
-            # ignore rescue
-          end
-        end
-      end
-    end
     if @message_id_object
       headers[:message_id] = "<#{self.class.message_id_for(@message_id_object)}>"
     end
@@ -88,15 +75,40 @@ class HelpdeskMailer < ActionMailer::Base
         body = reply_separator + "\n\n" + body
       end
 
-      mail(
+      # screenshots in the text go inline, so they show in the body
+      html_body, inline_ids = inline_images_html(issue, body)
+      # add any attachements (screenshots already inline are not repeated)
+      if journal.present? && text.present?
+        journal.details.each do |d|
+          if d.property == 'attachment'
+            a = Attachment.find_by(id: d.prop_key)
+            next if a.nil? || inline_ids.include?(a.id)
+            begin
+              attachments[a.filename] = File.binread(a.diskfile)
+            rescue
+              # ignore rescue
+            end
+          end
+        end
+      end
+
+      mail_headers = {
         :from     => sender.present? && sender || Setting.mail_from,
         :reply_to => sender.present? && sender || Setting.mail_from,
         :to       => recipient,
         :subject  => subject,
-        :body     => body,
         :date     => Time.zone.now,
         :cc       => carbon_copy
-      )
+      }
+      if html_body
+        # send an html part as well, so the screenshots show in the body
+        mail(mail_headers) do |format|
+          format.text { render :plain => body }
+          format.html { render :html => html_body.html_safe }
+        end
+      else
+        mail(mail_headers.merge(:body => body))
+      end
     else
       # fallback to a regular notifications email with redmine view
       @issue = issue
@@ -157,6 +169,30 @@ class HelpdeskMailer < ActionMailer::Base
   def references(object)
     @references_objects ||= []
     @references_objects << object
+  end
+
+  # Renders +text+ with the configured text formatting and embeds the
+  # screenshots it shows as inline attachments. Handles !image.png!,
+  # ![](image.png), full /attachments/download/.. URLs and raw <img> tags
+  # (as written by the WYSIWYG editor).
+  # Returns [html, embedded attachment ids], or [nil, []] when there is no
+  # screenshot to embed (the mail then stays plain text, as before).
+  def inline_images_html(issue, text)
+    return [nil, []] if Setting.plain_text_mail?
+
+    html = Redmine::WikiFormatting.to_html(Setting.text_formatting, text)
+    cids = {}
+    html = HelpdeskInlineImages.rewrite_images(html, issue: issue) do |a|
+      cids[a.id] ||= begin
+        name = attachments[a.filename] ? "#{a.id}_#{a.filename}" : a.filename
+        attachments.inline[name] = File.binread(a.diskfile)
+        attachments[name].url
+      end
+    end
+    cids.empty? ? [nil, []] : [html, cids.keys]
+  rescue => e
+    Rails.logger.error "Helpdesk: could not embed inline images: #{e.class}: #{e.message}"
+    [nil, []]
   end
 
   def default_first_reply(issue)
