@@ -17,6 +17,7 @@ class HelpdeskAttachmentsController < ApplicationController
     send_file attachment.diskfile,
               :filename => filename_for_content_disposition(attachment.filename),
               :type => attachment.content_type.presence || 'application/octet-stream',
-              :disposition => 'attachment'
+              # images show in the browser / mail client, other files download
+              :disposition => attachment.image? ? 'inline' : 'attachment'
   end
 end
