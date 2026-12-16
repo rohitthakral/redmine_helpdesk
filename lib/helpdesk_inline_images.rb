@@ -9,7 +9,9 @@ require 'securerandom'
 # (/attachments/download/12/image.png) or, in helpdesk mails, at bare file
 # names (image.png). Mail clients can't load either: one needs a Redmine
 # login, the other isn't a URL at all. This module swaps those images for
-# inline (cid:) parts carried inside the email itself.
+# inline (cid:) parts carried inside the email itself. Images that can't be
+# embedded (too big, plain-text mail, ...) get a signed link instead
+# (/helpdesk/attachments/:id/:token/:filename), which opens without a login.
 #
 # Registered as a mail interceptor, so it covers every Redmine email (issue
 # notifications, helpdesk replies, ...) whatever the delivery method. Only
@@ -24,6 +26,13 @@ module HelpdeskInlineImages
   IMG_SRC_RE = /(<img\b[^>]*?\bsrc\s*=\s*)(["'])(.*?)\2/im
   # /attachments/12, /attachments/download/12/x.png, /attachments/thumbnail/12/200
   ATTACHMENT_PATH_RE = %r{/attachments/(?:download/|thumbnail/)?(\d+)(?:/|\z)}
+  # signed links made by this module (never resolved again)
+  SIGNED_PATH_RE = %r{/helpdesk/attachments/\d+/}
+  # images in the text part: !image.png!, !>{width:50%}image.png(title)!,
+  # ![alt](image.png "title") and bare URLs
+  TEXTILE_IMG_RE = /!(?:[<>=]|\{[^}\n]*\}|\([^)\n]*\))*([^\s!(){}]+?)(?:\([^)\n]*\))?!/
+  MARKDOWN_IMG_RE = /!\[[^\]\n]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"'\n]*["'])?\s*\)/
+  URL_RE = %r{https?://[^\s<>"'\])]+}i
 
   # Mail interceptor hook
   def self.delivering_email(message)
@@ -32,20 +41,38 @@ module HelpdeskInlineImages
     Rails.logger.error "Helpdesk: could not embed inline images: #{e.class}: #{e.message}"
   end
 
-  # Rewrites the html part of +message+ so attachment screenshots are inline.
+  # Makes the screenshots of +message+ visible without a Redmine login:
+  # inline in the html part, signed links in the text part.
   def self.embed_in_message(message)
+    issue, project = context_for(message)
+    return if issue.nil? && project.nil?
+
+    sign_text_part(message, issue, project)
+    embed_html_part(message, issue, project)
+  end
+
+  # Rewrites the html part of +message+ so attachment screenshots are inline
+  # (or, when they can't be embedded, load from a signed link).
+  def self.embed_html_part(message, issue, project)
     return unless message.multipart?
     html_part = message.html_part
     return if html_part.nil?
 
-    issue, project = context_for(message)
-    return if issue.nil? && project.nil?
-
     cids = {}
-    html = rewrite_images(html_part.decoded.to_s, issue: issue, project: project) do |attachment|
+    original = html_part.decoded.to_s
+    html = rewrite_images(original, issue: issue, project: project) do |attachment|
       cids[attachment.id] ||= "#{SecureRandom.hex(12)}@#{cid_domain}"
     end
-    return if cids.empty?
+    return if html == original
+
+    if cids.empty?
+      new_html = Mail::Part.new
+      new_html.content_type = 'text/html; charset=UTF-8'
+      new_html.body = html
+      replace_part(message, html_part, new_html)
+      message.instance_variable_set(:@html_part, nil) if message.instance_variable_defined?(:@html_part)
+      return
+    end
 
     related = Mail::Part.new
     related.content_type = 'multipart/related'
@@ -65,33 +92,89 @@ module HelpdeskInlineImages
     message.instance_variable_set(:@html_part, nil) if message.instance_variable_defined?(:@html_part)
   end
 
-  # Replaces the src of every <img> in +html+ that resolves to an embeddable
-  # attachment with the cid the block returns for it. Stops embedding once
-  # MAX_TOTAL_BYTES is reached (later images keep their original src).
+  # Replaces the src of every <img> in +html+ that resolves to an image
+  # attachment of the issue/project: with the cid the block returns for it
+  # when it can be embedded, otherwise with its signed (login-free) link.
+  # Without a block every image gets the signed link. Stops embedding once
+  # MAX_TOTAL_BYTES is reached (later images get the signed link).
   def self.rewrite_images(html, issue: nil, project: nil)
     seen = {}
     total = 0
     html.gsub(IMG_SRC_RE) do
       m = Regexp.last_match
       a = attachment_for(CGI.unescapeHTML(m[3]), issue: issue, project: project)
-      if a && !seen[a.id] && total + a.filesize.to_i > MAX_TOTAL_BYTES
-        a = nil
-      end
-      if a
+      if a.nil?
+        m[0]
+      elsif block_given? && embeddable?(a) &&
+            (seen[a.id] || total + a.filesize.to_i <= MAX_TOTAL_BYTES)
         unless seen[a.id]
           seen[a.id] = true
           total += a.filesize.to_i
         end
         cid = yield(a).to_s.sub(/\Acid:/, '')
         "#{m[1]}#{m[2]}cid:#{cid}#{m[2]}"
+      elsif (url = signed_url(a))
+        "#{m[1]}#{m[2]}#{CGI.escapeHTML(url)}#{m[2]}"
       else
         m[0]
       end
     end
   end
 
-  # Returns the attachment an image +src+ points to, or nil when it isn't an
-  # embeddable image of +issue+'s project (or +project+).
+  # Replaces screenshots in plain +text+ (textile/markdown image markup,
+  # attachment URLs and raw <img> tags) with their signed, login-free links.
+  def self.sign_text(text, issue: nil, project: nil)
+    text = rewrite_images(text.to_s, issue: issue, project: project)
+    resolve = lambda do |match, src|
+      a = attachment_for(src, issue: issue, project: project)
+      (a && signed_url(a)) || match
+    end
+    text = text.gsub(MARKDOWN_IMG_RE) { resolve.call($&, $1) }
+    text = text.gsub(TEXTILE_IMG_RE) { resolve.call($&, $1) }
+    text.gsub(URL_RE) do
+      url = $&
+      trail = url[/[.,;:!?]+\z/].to_s
+      url = url[0, url.length - trail.length]
+      resolve.call(url, url) + trail
+    end
+  end
+
+  # Signed link that downloads +attachment+ without a Redmine login (see
+  # HelpdeskAttachmentsController), or nil when there is none.
+  def self.signed_url(attachment)
+    return nil unless attachment.container.is_a?(Issue)
+    host = Setting.host_name.to_s.strip.sub(%r{\A[a-z]+://}i, '').chomp('/')
+    return nil if host.empty?
+    protocol = Setting.protocol.to_s.presence || 'http'
+    "#{protocol}://#{host}/helpdesk/attachments/#{attachment.id}/" \
+      "#{HelpdeskAttachmentLink.token_for(attachment)}/#{ERB::Util.url_encode(attachment.filename)}"
+  end
+
+  # Swaps the screenshots in the text part of +message+ (or its body, for
+  # plain-text mail) for signed links.
+  def self.sign_text_part(message, issue, project)
+    if message.multipart?
+      part = message.text_part
+      return if part.nil?
+      original = part.decoded.to_s
+      text = sign_text(original, issue: issue, project: project)
+      return if text == original
+      new_text = Mail::Part.new
+      new_text.content_type = 'text/plain; charset=UTF-8'
+      new_text.body = text
+      replace_part(message, part, new_text)
+      message.instance_variable_set(:@text_part, nil) if message.instance_variable_defined?(:@text_part)
+    elsif message.mime_type.nil? || message.mime_type == 'text/plain'
+      original = message.decoded.to_s
+      text = sign_text(original, issue: issue, project: project)
+      return if text == original
+      message.body = text
+      message.charset = 'UTF-8'
+    end
+  end
+
+  # Returns the image attachment an image +src+ points to, or nil when it
+  # isn't an image of +issue+'s project (or +project+).
   def self.attachment_for(src, issue: nil, project: nil)
     src = src.to_s.strip
     return nil if src.empty? || src =~ /\A(cid|data):/i
@@ -105,11 +188,12 @@ module HelpdeskInlineImages
       name = unescape(src).downcase
       a = issue.attachments.select { |x| x.filename.to_s.downcase == name }.max_by(&:id)
     end
-    a if a && embeddable?(a)
+    a if a && a.image?
   end
 
   def self.attachment_id_from_url(src)
     uri = URI.parse(src)
+    return nil if uri.path.to_s =~ SIGNED_PATH_RE
     return nil if uri.host && !own_host?(uri)
     return nil if uri.host.nil? && uri.scheme
     m = uri.path.to_s.match(ATTACHMENT_PATH_RE)

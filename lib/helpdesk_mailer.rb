@@ -87,6 +87,8 @@ class HelpdeskMailer < ActionMailer::Base
 
       # screenshots in the text go inline, so they show in the body
       html_body, inline_ids = inline_images_html(issue, body)
+      # and in the text part, as links that open without a Redmine login
+      body = HelpdeskInlineImages.sign_text(body, issue: issue)
 
       # attach the other files (screenshots already inline are not repeated)
       other_attachments = sent_attachments.reject { |a| inline_ids.include?(a.id) }
@@ -210,16 +212,17 @@ class HelpdeskMailer < ActionMailer::Base
   def inline_images_html(issue, text)
     return [nil, []] if Setting.plain_text_mail?
 
-    html = Redmine::WikiFormatting.to_html(Setting.text_formatting, text)
+    original = Redmine::WikiFormatting.to_html(Setting.text_formatting, text)
     cids = {}
-    html = HelpdeskInlineImages.rewrite_images(html, issue: issue) do |a|
+    html = HelpdeskInlineImages.rewrite_images(original, issue: issue) do |a|
       cids[a.id] ||= begin
         name = attachments[a.filename] ? "#{a.id}_#{a.filename}" : a.filename
         attachments.inline[name] = File.binread(a.diskfile)
         attachments[name].url
       end
     end
-    cids.empty? ? [nil, []] : [html, cids.keys]
+    # images that couldn't be embedded load from their signed link instead
+    html == original ? [nil, []] : [html, cids.keys]
   rescue => e
     Rails.logger.error "Helpdesk: could not embed inline images: #{e.class}: #{e.message}"
     [nil, []]
