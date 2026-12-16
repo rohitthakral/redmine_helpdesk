@@ -21,9 +21,15 @@ require 'securerandom'
 module HelpdeskInlineImages
   MAX_IMAGE_BYTES = 10 * 1024 * 1024
   MAX_TOTAL_BYTES = 20 * 1024 * 1024
+  # Widest a screenshot is shown in an email (px); wider ones are scaled
+  # down so a full-screen capture doesn't stretch the email.
+  MAX_DISPLAY_WIDTH = 600
 
   # <img ... src="..."> / src='...'
-  IMG_SRC_RE = /(<img\b[^>]*?\bsrc\s*=\s*)(["'])(.*?)\2/im
+  IMG_SRC_RE = /(<img\b[^>]*?(?<![\w-])src\s*=\s*)(["'])(.*?)\2/im
+  # width= / height= attributes of a tag
+  SIZE_ATTR_RE = /\s(?:width|height)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/i
+  STYLE_ATTR_RE = /(\sstyle\s*=\s*)(["'])(.*?)\2/im
   # /attachments/12, /attachments/download/12/x.png, /attachments/thumbnail/12/200
   ATTACHMENT_PATH_RE = %r{/attachments/(?:download/|thumbnail/)?(\d+)(?:/|\z)}
   # signed links made by this module (never resolved again)
@@ -97,34 +103,100 @@ module HelpdeskInlineImages
   # when it can be embedded, otherwise with its signed (login-free) link.
   # Without a block every image gets the signed link. Stops embedding once
   # MAX_TOTAL_BYTES is reached (later images get the signed link).
-  def self.rewrite_images(html, issue: nil, project: nil)
+  # With +size+, rewritten images are also capped at MAX_DISPLAY_WIDTH.
+  def self.rewrite_images(html, issue: nil, project: nil, size: true)
     seen = {}
     total = 0
     html.gsub(IMG_SRC_RE) do
       m = Regexp.last_match
       a = attachment_for(CGI.unescapeHTML(m[3]), issue: issue, project: project)
-      if a.nil?
-        m[0]
-      elsif block_given? && embeddable?(a) &&
-            (seen[a.id] || total + a.filesize.to_i <= MAX_TOTAL_BYTES)
-        unless seen[a.id]
-          seen[a.id] = true
-          total += a.filesize.to_i
+      src =
+        if a.nil?
+          nil
+        elsif block_given? && embeddable?(a) &&
+              (seen[a.id] || total + a.filesize.to_i <= MAX_TOTAL_BYTES)
+          unless seen[a.id]
+            seen[a.id] = true
+            total += a.filesize.to_i
+          end
+          "cid:#{yield(a).to_s.sub(/\Acid:/, '')}"
+        elsif (url = signed_url(a))
+          CGI.escapeHTML(url)
         end
-        cid = yield(a).to_s.sub(/\Acid:/, '')
-        "#{m[1]}#{m[2]}cid:#{cid}#{m[2]}"
-      elsif (url = signed_url(a))
-        "#{m[1]}#{m[2]}#{CGI.escapeHTML(url)}#{m[2]}"
-      else
-        m[0]
-      end
+      # marker so the whole tag can be sized below
+      src ? "#{m[1]}#{m[2]}#{src}#{m[2]}\u0000#{a.id}\u0000" : m[0]
+    end.gsub(/(<img\b[^>]*?)\u0000(\d+)\u0000([^>]*>)/im) do
+      tag = "#{$1}#{$3}"
+      size ? size_tag(tag, Attachment.find_by(id: $2.to_i)) : tag
+    end.gsub(/\u0000\d+\u0000/, '')
+  end
+
+  # Caps an <img> tag at MAX_DISPLAY_WIDTH: sets width= (for Outlook) and
+  # max-width/height:auto (for the others). A smaller width set in the
+  # editor is kept; height= is dropped so the picture keeps its proportions.
+  def self.size_tag(tag, attachment)
+    set = tag[/\swidth\s*=\s*["']?(\d+)(?:px)?["']?(?=[\s>\/])/i, 1]&.to_i
+    set ||= tag.match(STYLE_ATTR_RE)&.[](3).to_s[/(?<![\w-])width\s*:\s*(\d+)px/i, 1]&.to_i
+    natural = attachment && image_width(attachment)
+    width = [set, natural, MAX_DISPLAY_WIDTH].compact.reject(&:zero?).min
+    width = nil if set.nil? && natural.nil? # unknown: let max-width do it
+    style = "max-width:#{width ? '100%' : "#{MAX_DISPLAY_WIDTH}px"};height:auto;"
+
+    tag = tag.gsub(SIZE_ATTR_RE, '')
+    if (sm = tag.match(STYLE_ATTR_RE))
+      kept = sm[3].split(';').reject { |d| d =~ /\A\s*(?:max-)?(?:width|height)\s*:/i }.map(&:strip).reject(&:empty?)
+      tag = tag.sub(STYLE_ATTR_RE) { "#{sm[1]}#{sm[2]}#{style}#{kept.join(';')}#{sm[2]}" }
+    else
+      tag = tag.sub(/\s*\/?>\z/) { |close| %( style="#{style}"#{close}) }
     end
+    width ? tag.sub(/\A<img\b/i, %(<img width="#{width}")) : tag
+  end
+
+  # Pixel width of an image attachment read from its file header (PNG, GIF,
+  # JPEG, BMP, WebP), or nil when it can't be read.
+  def self.image_width(attachment)
+    data = File.binread(attachment.diskfile, 256 * 1024)
+    return nil if data.nil? || data.bytesize < 30
+    if data.start_with?("\x89PNG".b)
+      data[16, 4].unpack1('N')
+    elsif data.start_with?('GIF8')
+      data[6, 2].unpack1('v')
+    elsif data.start_with?('BM')
+      data[18, 4].unpack1('l<').abs
+    elsif data[0, 4] == 'RIFF' && data[8, 4] == 'WEBP'
+      case data[12, 4]
+      when 'VP8X' then (data[24, 3] + "\0").unpack1('V') + 1
+      when 'VP8 ' then data[26, 2].unpack1('v') & 0x3fff
+      when 'VP8L' then (data[21, 4].unpack1('V') & 0x3fff) + 1
+      end
+    elsif data.start_with?("\xFF\xD8".b)
+      jpeg_width(data)
+    end
+  rescue StandardError
+    nil
+  end
+
+  def self.jpeg_width(data)
+    pos = 2
+    while pos + 9 < data.bytesize
+      return nil unless data.getbyte(pos) == 0xFF
+      marker = data.getbyte(pos + 1)
+      if marker == 0xFF
+        pos += 1
+        next
+      end
+      if (0xC0..0xCF).cover?(marker) && ![0xC4, 0xC8, 0xCC].include?(marker)
+        return data[pos + 7, 2].unpack1('n')
+      end
+      pos += 2 + data[pos + 2, 2].unpack1('n')
+    end
+    nil
   end
 
   # Replaces screenshots in plain +text+ (textile/markdown image markup,
   # attachment URLs and raw <img> tags) with their signed, login-free links.
   def self.sign_text(text, issue: nil, project: nil)
-    text = rewrite_images(text.to_s, issue: issue, project: project)
+    text = rewrite_images(text.to_s, issue: issue, project: project, size: false)
     resolve = lambda do |match, src|
       a = attachment_for(src, issue: issue, project: project)
       (a && signed_url(a)) || match

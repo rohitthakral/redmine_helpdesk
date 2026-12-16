@@ -162,6 +162,57 @@ class HelpdeskInlineImagesTest < ActionMailer::TestCase
     assert_equal text, mail.text_part.decoded.strip
   end
 
+  def test_wide_screenshot_is_capped_at_max_display_width
+    wide = create_image(@issue, 'wide.png', png(1920, 1080))
+    mail = deliver_to_supportclient("See !wide.png!")
+    img = mail.html_part.decoded[/<img\b[^>]*>/]
+    assert_include %(width="#{HelpdeskInlineImages::MAX_DISPLAY_WIDTH}"), img
+    assert_include 'max-width:100%;height:auto;', img
+    assert_not_include 'height="', img
+    assert_embedded mail, wide
+  end
+
+  def test_small_screenshot_keeps_its_width
+    mail = deliver_to_supportclient("See !screenshot.png!")
+    img = mail.html_part.decoded[/<img\b[^>]*>/]
+    assert_include 'width="1"', img
+  end
+
+  def test_width_set_in_editor_is_kept_when_smaller
+    wide = create_image(@issue, 'wide.png', png(1920, 1080))
+    mail = build_mail(@issue,
+      %(<img style="width: 300px; border: 1px" height="200" src="http://mydomain.foo/attachments/download/#{wide.id}/wide.png">))
+    HelpdeskInlineImages.delivering_email(mail)
+    img = mail.html_part.decoded[/<img\b[^>]*>/]
+    assert_include 'width="300"', img
+    assert_include 'style="max-width:100%;height:auto;border: 1px"', img
+    assert_not_include 'height="200"', img
+  end
+
+  def test_signed_link_image_is_capped_too
+    wide = create_image(@issue, 'wide.png', png(1920, 1080))
+    wide.update_column(:filesize, HelpdeskInlineImages::MAX_IMAGE_BYTES + 1)
+    mail = deliver_to_supportclient("See !wide.png!")
+    img = mail.html_part.decoded[/<img\b[^>]*>/]
+    assert_include signed_url(wide), img
+    assert_include 'width="600"', img
+  end
+
+  def test_image_width_reads_jpeg_and_gif_headers
+    jpeg = ["ffd8ffe000104a46494600010100000100010000ffc00011080438078003012200021101031101"].pack('H*') + "\0" * 40
+    gif = "GIF89a".b + [1280, 720].pack('vv') + "\0" * 40
+    { 'a.jpg' => [jpeg, 1920], 'a.gif' => [gif, 1280] }.each do |name, (data, width)|
+      assert_equal width, HelpdeskInlineImages.image_width(create_image(@issue, name, data))
+    end
+  end
+
+  def test_images_that_are_not_attachments_are_not_resized
+    html = %(<img src="http://elsewhere.example/x.png" width="2000">)
+    mail = build_mail(@issue, html)
+    HelpdeskInlineImages.delivering_email(mail)
+    assert_include html, mail.html_part.decoded
+  end
+
   def test_interceptor_ignores_attachments_of_other_projects
     other = create_image(Issue.where.not(:project_id => @issue.project_id).first, 'secret.png')
     src = "http://mydomain.foo/attachments/download/#{other.id}/secret.png"
@@ -180,9 +231,14 @@ class HelpdeskInlineImagesTest < ActionMailer::TestCase
 
   private
 
-  def create_image(issue, filename)
+  # PNG header with the given size (enough for the size check)
+  def png(width, height)
+    PNG[0, 16] + [width, height].pack('NN') + PNG[24..]
+  end
+
+  def create_image(issue, filename, data = PNG)
     path = File.join(Dir.mktmpdir, filename)
-    File.binwrite(path, PNG)
+    File.binwrite(path, data)
     Attachment.create!(:container => issue, :author => User.find(1),
                        :file => Rack::Test::UploadedFile.new(path, 'image/png', true))
   end
